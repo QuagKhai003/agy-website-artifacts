@@ -1528,8 +1528,33 @@ function findCloudflaredBinary() {
 }
 
 /**
- * Starts a stable public HTTPS tunnel (prefers Cloudflare Quick Tunnel via bundled
- * or system-installed cloudflared; falls back to OpenSSH localhost.run) with auto-reconnect.
+ * Reads Named Cloudflare Tunnel config from env vars (AGY_CF_TUNNEL_NAME + AGY_PUBLIC_URL)
+ * or ~/.cloudflared/config.yml if present.
+ */
+function findNamedCloudflareTunnel() {
+  const envName = (process.env.AGY_CF_TUNNEL_NAME || "").trim();
+  const envUrl = (process.env.AGY_PUBLIC_URL || "").trim().replace(/\/+$/, "");
+  if (envName && envUrl) {
+    return { tunnelName: envName, publicUrl: envUrl };
+  }
+  try {
+    const cfgPath = path.join(os.homedir(), ".cloudflared", "config.yml");
+    if (fs.existsSync(cfgPath)) {
+      const raw = fs.readFileSync(cfgPath, "utf8");
+      const tMatch = raw.match(/^\s*tunnel:\s*([^\s#]+)/m);
+      const hMatch = raw.match(/^\s*-\s*hostname:\s*([^\s#]+)/m);
+      if (tMatch && hMatch) {
+        const host = hMatch[1].replace(/^https?:\/\//, "").replace(/\/+$/, "");
+        return { tunnelName: tMatch[1], publicUrl: `https://${host}` };
+      }
+    }
+  } catch (_) {}
+  return null;
+}
+
+/**
+ * Starts a stable public HTTPS tunnel (Priority: Named Cloudflare Tunnel ->
+ * Cloudflare Quick Tunnel via HTTP/2 -> OpenSSH localhost.run) with auto-reconnect.
  */
 async function ensurePublicTunnel() {
   if (publicTunnelUrl && tunnelProcess && !tunnelProcess.killed && tunnelProcess.exitCode === null) {
@@ -1538,6 +1563,9 @@ async function ensurePublicTunnel() {
   await ensureGatewayServer();
 
   const cloudflaredBin = findCloudflaredBinary();
+  const namedTunnel = cloudflaredBin && process.env.AGY_PREFER_SSH !== "1"
+    ? findNamedCloudflareTunnel()
+    : null;
 
   return new Promise((resolve) => {
     let settled = false;
@@ -1552,10 +1580,16 @@ async function ensurePublicTunnel() {
     };
 
     try {
-      if (cloudflaredBin) {
+      if (namedTunnel) {
         tunnelProcess = spawn(
           cloudflaredBin,
-          ["tunnel", "--no-autoupdate", "--url", `http://127.0.0.1:${gatewayPort}`],
+          ["tunnel", "--no-autoupdate", "--protocol", "http2", "run", namedTunnel.tunnelName],
+          { stdio: ["ignore", "pipe", "pipe"], windowsHide: true }
+        );
+      } else if (cloudflaredBin && process.env.AGY_PREFER_SSH !== "1") {
+        tunnelProcess = spawn(
+          cloudflaredBin,
+          ["tunnel", "--no-autoupdate", "--protocol", "http2", "--url", `http://127.0.0.1:${gatewayPort}`],
           { stdio: ["ignore", "pipe", "pipe"], windowsHide: true }
         );
       } else {
@@ -1582,6 +1616,10 @@ async function ensurePublicTunnel() {
 
       const onData = (chunk) => {
         const text = chunk.toString("utf8");
+        if (namedTunnel && /Registered tunnel connection/i.test(text)) {
+          finish(namedTunnel.publicUrl);
+          return;
+        }
         const cfMatch = text.match(/https:\/\/[a-zA-Z0-9-]+\.trycloudflare\.com/);
         if (cfMatch) {
           finish(cfMatch[0]);
